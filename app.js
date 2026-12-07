@@ -10,6 +10,10 @@ const DEFAULT_CATEGORIES = [
   { id: "other", name: "Khác", type: "expense" }
 ];
 
+const GOOGLE_CONFIG = window.CASHFLOW_GOOGLE_CONFIG || {};
+const DRIVE_FILE_NAME = "cashflow-data.json";
+const GOOGLE_DRIVE_API = "https://www.googleapis.com";
+
 const CHART_COLORS = [
   "#0ea5e9",
   "#f97316",
@@ -79,8 +83,21 @@ const totalTransactionsElement = document.getElementById("total-transactions");
 const transactionListElement = document.getElementById("transaction-list");
 const clearAllButton = document.getElementById("clear-all");
 
+const googleLoginButton = document.getElementById("google-login");
+const googleLogoutButton = document.getElementById("google-logout");
+const googleAccountNameElement = document.getElementById("google-account-name");
+const googleSyncStatusElement = document.getElementById("google-sync-status");
+const driveSyncNowButton = document.getElementById("drive-sync-now");
+const driveLoadNowButton = document.getElementById("drive-load-now");
+const driveBackupStatusElement = document.getElementById("drive-backup-status");
+
 let expenseCategoryChart;
 let cashflowChart;
+let googleTokenClient = null;
+let googleAccessToken = null;
+let googleDriveFileId = null;
+let driveSyncTimer = null;
+let driveSyncInProgress = false;
 
 let transactions = loadTransactions();
 let categories = loadCategories(transactions);
@@ -89,6 +106,7 @@ let activeView = loadActiveView();
 let advancedFilterOpen = false;
 let editingTransactionId = null;
 
+initializeGoogleSignIn();
 initializeCollapsiblePanels();
 initializeViewNavigation();
 saveTransactions(transactions);
@@ -129,6 +147,10 @@ function bindEvents() {
   exportCsvButton.addEventListener("click", handleExportCsv);
   importTriggerButton.addEventListener("click", handleOpenImportDialog);
   importFileInput.addEventListener("change", handleImportFile);
+  googleLoginButton.addEventListener("click", handleGoogleLogin);
+  googleLogoutButton.addEventListener("click", handleGoogleLogout);
+  driveSyncNowButton.addEventListener("click", () => syncCurrentDataToDrive(true));
+  driveLoadNowButton.addEventListener("click", loadCurrentDataFromDrive);
 
   for (const button of pageMenuButtons) {
     button.addEventListener("click", handleSwitchView);
@@ -1752,6 +1774,7 @@ function buildCategoriesWithTransactions(categoryCandidates, transactionList) {
 function saveTransactions(data) {
   try {
     localStorage.setItem(TRANSACTION_STORAGE_KEY, JSON.stringify(data));
+    scheduleDriveSync();
   } catch (error) {
     console.error("Không thể lưu dữ liệu giao dịch vào localStorage.", error);
     alert("Không thể lưu dữ liệu giao dịch. Hãy kiểm tra dung lượng localStorage của trình duyệt.");
@@ -1761,6 +1784,7 @@ function saveTransactions(data) {
 function saveCategories(data) {
   try {
     localStorage.setItem(CATEGORY_STORAGE_KEY, JSON.stringify(data));
+    scheduleDriveSync();
   } catch (error) {
     console.error("Không thể lưu dữ liệu danh mục vào localStorage.", error);
     alert("Không thể lưu dữ liệu danh mục. Hãy kiểm tra dung lượng localStorage của trình duyệt.");
@@ -1933,4 +1957,329 @@ function escapeHtml(value) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#039;");
+}
+
+function initializeGoogleSignIn() {
+  if (!GOOGLE_CONFIG.clientId || !window.google?.accounts?.oauth2) {
+    googleSyncStatusElement.textContent = "Google chưa sẵn sàng";
+    return;
+  }
+
+  googleTokenClient = window.google.accounts.oauth2.initTokenClient({
+    client_id: GOOGLE_CONFIG.clientId,
+    scope: GOOGLE_CONFIG.scopes || "https://www.googleapis.com/auth/drive.appdata",
+    callback: handleGoogleTokenResponse,
+    error_callback: (error) => {
+      console.error("Google login error", error);
+      setDriveStatus("Không thể đăng nhập Google.");
+    },
+  });
+}
+
+function handleGoogleLogin() {
+  if (!googleTokenClient) {
+    alert("Google Identity Services chưa tải hoặc Client ID chưa được cấu hình.");
+    return;
+  }
+
+  setDriveStatus("Đang chờ bạn cấp quyền Google...");
+  googleTokenClient.requestAccessToken({ prompt: "consent" });
+}
+
+async function handleGoogleTokenResponse(tokenResponse) {
+  if (tokenResponse.error) {
+    console.error("Google token error", tokenResponse.error);
+    setDriveStatus("Đăng nhập Google không thành công.");
+    return;
+  }
+
+  googleAccessToken = tokenResponse.access_token;
+  googleLoginButton.classList.add("hidden");
+  googleLogoutButton.classList.remove("hidden");
+  driveSyncNowButton.disabled = false;
+  driveLoadNowButton.disabled = false;
+  googleSyncStatusElement.textContent = "Đang kết nối Google Drive...";
+
+  await loadGoogleAccountProfile();
+  await initializeDriveForCurrentUser();
+}
+
+async function loadGoogleAccountProfile() {
+  try {
+    const response = await fetch(`${GOOGLE_DRIVE_API}/oauth2/v3/userinfo`, {
+      headers: { Authorization: `Bearer ${googleAccessToken}` },
+    });
+    if (!response.ok) {
+      throw new Error(`Profile request failed: ${response.status}`);
+    }
+
+    const profile = await response.json();
+    googleAccountNameElement.textContent = profile.email || profile.name || "Đã đăng nhập Google";
+  } catch (error) {
+    console.error("Không thể tải thông tin tài khoản Google.", error);
+    googleAccountNameElement.textContent = "Đã đăng nhập Google";
+  }
+}
+
+function handleGoogleLogout() {
+  if (googleAccessToken && window.google?.accounts?.oauth2) {
+    window.google.accounts.oauth2.revoke(googleAccessToken, () => {});
+  }
+
+  googleAccessToken = null;
+  googleDriveFileId = null;
+  googleLoginButton.classList.remove("hidden");
+  googleLogoutButton.classList.add("hidden");
+  driveSyncNowButton.disabled = true;
+  driveLoadNowButton.disabled = true;
+  googleAccountNameElement.textContent = "Chưa đăng nhập Google";
+  googleSyncStatusElement.textContent = "Dữ liệu đang lưu trên máy";
+  setDriveStatus("Đăng nhập Google để đồng bộ dữ liệu riêng cho tài khoản của bạn.");
+}
+
+async function initializeDriveForCurrentUser() {
+  try {
+    googleDriveFileId = await findDriveDataFile();
+
+    if (!googleDriveFileId) {
+      await syncCurrentDataToDrive(true);
+      setDriveStatus("Đã tạo dữ liệu sao lưu trên Google Drive.");
+      return;
+    }
+
+    const remotePayload = await downloadDriveDataFile(googleDriveFileId);
+    if (!remotePayload) {
+      await syncCurrentDataToDrive(true);
+      return;
+    }
+
+    const localPayload = createDrivePayload();
+    const remoteHasData = remotePayload.transactions?.length || remotePayload.categories?.length;
+    const localHasData = localPayload.transactions?.length || localPayload.categories?.length;
+
+    if (localHasData && remoteHasData && !payloadsEqual(localPayload, remotePayload)) {
+      const useRemote = window.confirm(
+        "Tìm thấy dữ liệu khác nhau giữa máy và Google Drive.\n\nOK: dùng dữ liệu trên Google Drive\nHủy: giữ dữ liệu máy và ghi đè lên Drive",
+      );
+      if (useRemote) {
+        applyRemotePayload(remotePayload);
+      } else {
+        await syncCurrentDataToDrive(true);
+      }
+    } else if (remoteHasData) {
+      applyRemotePayload(remotePayload);
+    } else {
+      await syncCurrentDataToDrive(true);
+    }
+  } catch (error) {
+    console.error("Không thể khởi tạo Google Drive.", error);
+    setDriveStatus("Không thể truy cập Google Drive. Thử đăng nhập lại.");
+  }
+}
+
+function createDrivePayload() {
+  return {
+    schemaVersion: 1,
+    updatedAt: new Date().toISOString(),
+    transactions,
+    categories,
+  };
+}
+
+function payloadsEqual(a, b) {
+  const normalizePayload = (payload) => JSON.stringify({
+    transactions: payload.transactions || [],
+    categories: payload.categories || [],
+  });
+  return normalizePayload(a) === normalizePayload(b);
+}
+
+function scheduleDriveSync() {
+  if (!googleAccessToken) {
+    return;
+  }
+
+  window.clearTimeout(driveSyncTimer);
+  googleSyncStatusElement.textContent = "Đang chờ đồng bộ...";
+  driveSyncTimer = window.setTimeout(() => syncCurrentDataToDrive(false), 700);
+}
+
+async function syncCurrentDataToDrive(manual) {
+  if (!googleAccessToken) {
+    if (manual) {
+      alert("Vui lòng đăng nhập Google trước.");
+    }
+    return;
+  }
+  if (driveSyncInProgress) {
+    return;
+  }
+
+  driveSyncInProgress = true;
+  setDriveStatus("Đang đồng bộ với Google Drive...");
+
+  try {
+    googleDriveFileId = await findDriveDataFile(googleDriveFileId);
+    const payload = createDrivePayload();
+
+    if (googleDriveFileId) {
+      await updateDriveDataFile(googleDriveFileId, payload);
+    } else {
+      googleDriveFileId = await createDriveDataFile(payload);
+    }
+
+    const timeText = new Intl.DateTimeFormat("vi-VN", {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    }).format(new Date());
+    googleSyncStatusElement.textContent = `Đã đồng bộ Drive lúc ${timeText}`;
+    setDriveStatus("Dữ liệu đã được lưu an toàn trong appDataFolder của tài khoản Google.");
+  } catch (error) {
+    console.error("Không thể đồng bộ Google Drive.", error);
+    googleSyncStatusElement.textContent = "Đồng bộ Drive thất bại";
+    setDriveStatus("Không thể đồng bộ. Kiểm tra quyền Google Drive và thử lại.");
+  } finally {
+    driveSyncInProgress = false;
+  }
+}
+
+async function loadCurrentDataFromDrive() {
+  if (!googleAccessToken) {
+    alert("Vui lòng đăng nhập Google trước.");
+    return;
+  }
+
+  try {
+    googleDriveFileId = await findDriveDataFile(googleDriveFileId);
+    if (!googleDriveFileId) {
+      alert("Chưa có dữ liệu trên Google Drive.");
+      return;
+    }
+
+    const remotePayload = await downloadDriveDataFile(googleDriveFileId);
+    if (!remotePayload) {
+      throw new Error("Drive file content is empty");
+    }
+
+    if (!window.confirm("Tải dữ liệu từ Google Drive thay thế dữ liệu đang lưu trên máy?")) {
+      return;
+    }
+
+    applyRemotePayload(remotePayload);
+  } catch (error) {
+    console.error("Không thể tải dữ liệu Drive.", error);
+    setDriveStatus("Không thể tải dữ liệu từ Google Drive.");
+  }
+}
+
+function applyRemotePayload(payload) {
+  transactions = Array.isArray(payload.transactions)
+    ? payload.transactions.map(normalizeTransaction).filter(isValidTransaction)
+    : [];
+  categories = buildCategoriesWithTransactions(
+    Array.isArray(payload.categories) ? payload.categories : [],
+    transactions,
+  );
+
+  localStorage.setItem(TRANSACTION_STORAGE_KEY, JSON.stringify(transactions));
+  localStorage.setItem(CATEGORY_STORAGE_KEY, JSON.stringify(categories));
+  syncFilterControls();
+  render();
+  setDriveStatus("Đã tải dữ liệu từ Google Drive.");
+  googleSyncStatusElement.textContent = "Đã đồng bộ từ Google Drive";
+}
+
+async function findDriveDataFile(preferredFileId) {
+  if (preferredFileId) {
+    try {
+      const checkResponse = await driveFetch(`${GOOGLE_DRIVE_API}/drive/v3/files/${encodeURIComponent(preferredFileId)}?fields=id,name`, {});
+      if (checkResponse.ok) {
+        return preferredFileId;
+      }
+    } catch (error) {
+      console.error("Không thể kiểm tra file Drive ưu tiên.", error);
+    }
+  }
+
+  const query = encodeURIComponent(`name='${DRIVE_FILE_NAME}' and trashed=false`);
+  const response = await driveFetch(
+    `${GOOGLE_DRIVE_API}/drive/v3/files?spaces=appDataFolder&q=${query}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime desc&pageSize=10`,
+    {},
+  );
+  if (!response.ok) {
+    throw new Error(`Drive list failed: ${response.status}`);
+  }
+
+  const result = await response.json();
+  return result.files?.[0]?.id || null;
+}
+
+async function downloadDriveDataFile(fileId) {
+  const response = await driveFetch(
+    `${GOOGLE_DRIVE_API}/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    {},
+  );
+  if (!response.ok) {
+    throw new Error(`Drive download failed: ${response.status}`);
+  }
+
+  return response.json();
+}
+
+async function createDriveDataFile(payload) {
+  const boundary = `cashflow_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+  const metadata = JSON.stringify({
+    name: DRIVE_FILE_NAME,
+    mimeType: "application/json",
+    parents: ["appDataFolder"],
+  });
+  const body =
+    `--${boundary}\r\n` +
+    "Content-Type: application/json; charset=UTF-8\r\n\r\n" +
+    `${metadata}\r\n` +
+    `--${boundary}\r\n` +
+    "Content-Type: application/json\r\n\r\n" +
+    `${JSON.stringify(payload)}\r\n` +
+    `--${boundary}--`;
+
+  const response = await driveFetch(`${GOOGLE_DRIVE_API}/upload/drive/v3/files?uploadType=multipart&fields=id`, {
+    method: "POST",
+    headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+    body,
+  });
+  if (!response.ok) {
+    throw new Error(`Drive create failed: ${response.status}`);
+  }
+
+  const result = await response.json();
+  return result.id;
+}
+
+async function updateDriveDataFile(fileId, payload) {
+  const response = await driveFetch(
+    `${GOOGLE_DRIVE_API}/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`Drive update failed: ${response.status}`);
+  }
+}
+
+function driveFetch(url, options) {
+  return fetch(url, {
+    ...options,
+    headers: {
+      ...(options.headers || {}),
+      Authorization: `Bearer ${googleAccessToken}`,
+    },
+  });
+}
+
+function setDriveStatus(message) {
+  driveBackupStatusElement.textContent = message;
 }

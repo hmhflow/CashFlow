@@ -193,6 +193,53 @@ body {
   line-height: 1.45;
 }
 
+.hero-actions {
+  display: grid;
+  justify-items: end;
+  gap: 10px;
+  max-width: 360px;
+}
+
+.google-account {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.google-account > div {
+  display: grid;
+  gap: 2px;
+  text-align: right;
+}
+
+.google-account strong {
+  font-size: 13px;
+}
+
+.google-account span,
+.drive-sync-panel p {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.drive-sync-panel {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 14px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #f7fbff;
+}
+
+.drive-sync-panel p {
+  margin: 4px 0 0;
+}
+
 .range-pill {
   background: #e4f2ff;
   color: #0b4f95;
@@ -794,6 +841,25 @@ tbody tr:hover {
 
   .range-pill {
     width: 100%;
+  }
+
+  .hero-actions {
+    width: 100%;
+    max-width: none;
+    justify-items: start;
+  }
+
+  .google-account {
+    justify-content: flex-start;
+  }
+
+  .google-account > div {
+    text-align: left;
+  }
+
+  .drive-sync-panel {
+    align-items: flex-start;
+    flex-direction: column;
   }
 
   .category-form {

@@ -6,6 +6,8 @@
   <title>Quản lý chi tiêu cá nhân</title>
   <link rel="stylesheet" href="styles.css" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer></script>
+  <script src="https://accounts.google.com/gsi/client" defer></script>
+  <script src="google-config.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -32,7 +34,17 @@
         <h1>Quản lý chi tiêu cá nhân</h1>
         <p>Tách rõ từng khu vực để quản lý thuận tiện: tổng quan, giao dịch & danh mục, sao lưu & khôi phục.</p>
       </div>
-      <div id="active-range-label" class="range-pill">Trang tổng quan</div>
+      <div class="hero-actions">
+        <div id="active-range-label" class="range-pill">Trang tổng quan</div>
+        <div class="google-account">
+          <div>
+            <strong id="google-account-name">Chưa đăng nhập Google</strong>
+            <span id="google-sync-status">Dữ liệu đang lưu trên máy</span>
+          </div>
+          <button id="google-login" type="button">Đăng nhập Google</button>
+          <button id="google-logout" class="ghost hidden" type="button">Đăng xuất</button>
+        </div>
+      </div>
     </header>
 
     <nav class="card page-menu" aria-label="Điều hướng">
@@ -269,6 +281,16 @@
     <section class="app-view hidden" data-view="backup">
       <section class="card">
         <h2>Sao lưu & khôi phục dữ liệu</h2>
+        <div class="drive-sync-panel">
+          <div>
+            <strong>Google Drive</strong>
+            <p id="drive-backup-status">Đăng nhập Google để đồng bộ dữ liệu riêng cho tài khoản của bạn.</p>
+          </div>
+          <div class="backup-actions">
+            <button id="drive-sync-now" class="ghost" type="button" disabled>Đồng bộ ngay</button>
+            <button id="drive-load-now" class="ghost" type="button" disabled>Tải dữ liệu Drive</button>
+          </div>
+        </div>
         <div class="backup-actions">
           <button id="export-json" type="button">Xuất JSON</button>
           <button id="export-csv" class="ghost" type="button">Xuất CSV</button>
