@@ -86,6 +86,7 @@ const clearAllButton = document.getElementById("clear-all");
 const googleLoginButton = document.getElementById("google-login");
 const googleLoginRequiredElement = document.getElementById("google-login-required");
 const googleLoginRequiredButton = document.getElementById("google-login-required-button");
+const googleLoginStatusElement = document.getElementById("google-login-status");
 const appShellElement = document.getElementById("app-shell");
 const googleLogoutButton = document.getElementById("google-logout");
 const googleAccountNameElement = document.getElementById("google-account-name");
@@ -98,6 +99,8 @@ const driveBackupStatusElement = document.getElementById("drive-backup-status");
 let expenseCategoryChart;
 let cashflowChart;
 let googleTokenClient = null;
+let googleIdentityServicesLoadPromise = null;
+let googleIdentityServicesLoading = false;
 let googleAccessToken = null;
 let googleDriveFileId = null;
 let driveSyncTimer = null;
@@ -1966,40 +1969,76 @@ function escapeHtml(value) {
 }
 
 function initializeGoogleSignIn() {
-  if (!GOOGLE_CONFIG.clientId || !window.google?.accounts?.oauth2) {
-    googleSyncStatusElement.textContent = "Google chưa sẵn sàng";
+  if (!isGoogleClientIdConfigured()) {
+    setGoogleLoginButtonsDisabled(false);
+    setGoogleLoginStatus(
+      "Chưa cấu hình OAuth Client ID. Hãy kiểm tra google-config.js và hướng dẫn GOOGLE_DRIVE_SETUP.md.",
+      "error"
+    );
     return;
   }
 
-  googleTokenClient = window.google.accounts.oauth2.initTokenClient({
-    client_id: GOOGLE_CONFIG.clientId,
-    scope: GOOGLE_CONFIG.scopes || "openid email profile https://www.googleapis.com/auth/drive.appdata",
-    callback: handleGoogleTokenResponse,
-    error_callback: (error) => {
-      console.error("Google login error", error);
-      setDriveStatus("Không thể đăng nhập Google.");
-    },
-  });
+  setGoogleLoginButtonsDisabled(true);
+  setGoogleLoginStatus("Đang tải dịch vụ đăng nhập an toàn của Google...", "loading");
+
+  loadGoogleIdentityServices()
+    .then(() => {
+      googleTokenClient = window.google.accounts.oauth2.initTokenClient({
+        client_id: GOOGLE_CONFIG.clientId,
+        scope: GOOGLE_CONFIG.scopes || "openid email profile https://www.googleapis.com/auth/drive.appdata",
+        callback: handleGoogleTokenResponse,
+        error_callback: handleGoogleIdentityServicesError,
+      });
+      setGoogleLoginButtonsDisabled(false);
+      setGoogleLoginStatus("Đã sẵn sàng. Nhấn nút bên dưới để đăng nhập.", "success");
+    })
+    .catch((error) => {
+      googleTokenClient = null;
+      console.error("Không thể khởi tạo Google Identity Services.", error);
+      setGoogleLoginButtonsDisabled(false);
+      setGoogleLoginStatus(getGoogleInitializationErrorMessage(error), "error");
+    });
 }
 
 function handleGoogleLogin() {
-  if (!googleTokenClient) {
-    alert("Google Identity Services chưa tải hoặc Client ID chưa được cấu hình.");
+  if (!isGoogleClientIdConfigured()) {
+    setGoogleLoginStatus(
+      "Chưa cấu hình OAuth Client ID. Hãy kiểm tra google-config.js và hướng dẫn GOOGLE_DRIVE_SETUP.md.",
+      "error"
+    );
     return;
   }
 
+  if (!googleTokenClient) {
+    if (googleIdentityServicesLoading) {
+      setGoogleLoginStatus("Google đang tải, vui lòng đợi trong giây lát.", "loading");
+    } else {
+      setGoogleLoginStatus("Đang thử kết nối lại với Google...", "loading");
+      initializeGoogleSignIn();
+    }
+    return;
+  }
+
+  setGoogleLoginStatus("Đang mở cửa sổ đăng nhập Google...", "loading");
   setDriveStatus("Đang chờ bạn cấp quyền Google...");
-  googleTokenClient.requestAccessToken({ prompt: "consent" });
+  try {
+    googleTokenClient.requestAccessToken({ prompt: "consent" });
+  } catch (error) {
+    console.error("Không thể mở cửa sổ đăng nhập Google.", error);
+    setGoogleLoginStatus(getGooglePopupErrorMessage(error), "error");
+  }
 }
 
 async function handleGoogleTokenResponse(tokenResponse) {
-  if (tokenResponse.error) {
-    console.error("Google token error", tokenResponse.error);
+  if (tokenResponse?.error || !tokenResponse?.access_token) {
+    console.error("Google token error", tokenResponse?.error || "missing-access-token");
+    setGoogleLoginStatus(getGoogleTokenErrorMessage(tokenResponse?.error), "error");
     setDriveStatus("Đăng nhập Google không thành công.");
     return;
   }
 
   googleAccessToken = tokenResponse.access_token;
+  setGoogleLoginStatus("Đăng nhập thành công. Đang kết nối Google Drive...", "success");
   googleLoginRequiredElement.classList.add("is-hidden");
   appShellElement.classList.remove("hidden");
   googleLoginButton.classList.add("hidden");
@@ -2011,6 +2050,101 @@ async function handleGoogleTokenResponse(tokenResponse) {
 
   await loadGoogleAccountProfile();
   await initializeDriveForCurrentUser();
+}
+
+function isGoogleClientIdConfigured() {
+  return typeof GOOGLE_CONFIG.clientId === "string"
+    && GOOGLE_CONFIG.clientId.trim().endsWith(".apps.googleusercontent.com");
+}
+
+function loadGoogleIdentityServices() {
+  if (window.google?.accounts?.oauth2) {
+    return Promise.resolve();
+  }
+  if (googleIdentityServicesLoadPromise) {
+    return googleIdentityServicesLoadPromise;
+  }
+
+  googleIdentityServicesLoading = true;
+  googleIdentityServicesLoadPromise = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    let timeoutId;
+    let settled = false;
+
+    const finish = (error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      window.clearTimeout(timeoutId);
+      script.onload = null;
+      script.onerror = null;
+      if (error) {
+        script.remove();
+        reject(error);
+      } else if (window.google?.accounts?.oauth2) {
+        resolve();
+      } else {
+        script.remove();
+        reject(new Error("gis-api-unavailable"));
+      }
+    };
+
+    script.src = "https://accounts.google.com/gsi/client";
+    script.async = true;
+    script.onload = () => finish();
+    script.onerror = () => finish(new Error("gis-script-load-failed"));
+    timeoutId = window.setTimeout(() => finish(new Error("gis-script-timeout")), 15000);
+    document.head.appendChild(script);
+  }).finally(() => {
+    googleIdentityServicesLoading = false;
+    googleIdentityServicesLoadPromise = null;
+  });
+
+  return googleIdentityServicesLoadPromise;
+}
+
+function handleGoogleIdentityServicesError(error) {
+  console.error("Google Identity Services báo lỗi.", error);
+  setGoogleLoginStatus(getGooglePopupErrorMessage(error), "error");
+  setDriveStatus("Không thể đăng nhập Google.");
+}
+
+function setGoogleLoginButtonsDisabled(disabled) {
+  googleLoginRequiredButton.disabled = disabled;
+  googleLoginButton.disabled = disabled;
+}
+
+function setGoogleLoginStatus(message, state) {
+  googleLoginStatusElement.textContent = message;
+  googleLoginStatusElement.dataset.state = state;
+}
+
+function getGoogleInitializationErrorMessage(error) {
+  if (error?.message === "gis-script-load-failed" || error?.message === "gis-script-timeout") {
+    return "Không tải được dịch vụ đăng nhập Google. Kiểm tra kết nối mạng hoặc trình chặn nội dung, rồi nhấn để thử lại.";
+  }
+  if (error?.message === "gis-api-unavailable") {
+    return "Dịch vụ Google tải không đầy đủ. Hãy thử tải lại trang hoặc kiểm tra mạng/trình chặn nội dung.";
+  }
+  return "Không khởi tạo được đăng nhập Google. Kiểm tra OAuth Client ID và Authorized JavaScript origins trong Google Cloud Console.";
+}
+
+function getGooglePopupErrorMessage(error) {
+  if (error?.type === "popup_failed_to_open") {
+    return "Trình duyệt đã chặn cửa sổ đăng nhập. Hãy cho phép cửa sổ bật lên cho trang này rồi thử lại.";
+  }
+  if (error?.type === "popup_closed") {
+    return "Bạn đã đóng cửa sổ đăng nhập trước khi hoàn tất.";
+  }
+  return "Không mở được đăng nhập Google. Kiểm tra cửa sổ bật lên, OAuth Client ID và Authorized JavaScript origins.";
+}
+
+function getGoogleTokenErrorMessage(error) {
+  if (error === "access_denied") {
+    return "Bạn chưa cấp quyền cần thiết. Hãy thử lại và chấp thuận quyền Google Drive.";
+  }
+  return "Google từ chối yêu cầu đăng nhập. Kiểm tra OAuth Client ID, Authorized JavaScript origins, màn hình đồng ý OAuth và Google Drive API.";
 }
 
 async function loadGoogleAccountProfile() {
