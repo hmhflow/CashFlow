@@ -13,6 +13,7 @@ const DEFAULT_CATEGORIES = [
 const GOOGLE_CONFIG = window.CASHFLOW_GOOGLE_CONFIG || {};
 const DRIVE_FILE_NAME = "cashflow-data.json";
 const GOOGLE_DRIVE_API = "https://www.googleapis.com";
+const GOOGLE_DRIVE_APPDATA_SCOPE = "https://www.googleapis.com/auth/drive.appdata";
 
 const CHART_COLORS = [
   "#0ea5e9",
@@ -91,9 +92,6 @@ const appShellElement = document.getElementById("app-shell");
 const googleLogoutButton = document.getElementById("google-logout");
 const googleAccountNameElement = document.getElementById("google-account-name");
 const googleSyncStatusElement = document.getElementById("google-sync-status");
-const driveSyncNowButton = document.getElementById("drive-sync-now");
-const driveLoadNowButton = document.getElementById("drive-load-now");
-const driveUploadLocalButton = document.getElementById("drive-upload-local");
 const driveBackupStatusElement = document.getElementById("drive-backup-status");
 
 let expenseCategoryChart;
@@ -102,12 +100,19 @@ let googleTokenClient = null;
 let googleIdentityServicesLoadPromise = null;
 let googleIdentityServicesLoading = false;
 let googleAccessToken = null;
+let googleAccountId = null;
 let googleDriveFileId = null;
 let driveSyncTimer = null;
 let driveSyncInProgress = false;
+let driveSavePending = false;
+let driveDataReady = false;
+let driveSessionVersion = 0;
+let driveRetryDelay = 2000;
+let legacyCacheCleanupFailed = false;
+let legacyMigrationNotCompleted = false;
 
-let transactions = loadTransactions();
-let categories = loadCategories(transactions);
+let transactions = [];
+let categories = DEFAULT_CATEGORIES.map((item) => ({ ...item }));
 let filterState = createInitialFilterState();
 let activeView = loadActiveView();
 let advancedFilterOpen = false;
@@ -116,16 +121,14 @@ let editingTransactionId = null;
 initializeGoogleSignIn();
 initializeCollapsiblePanels();
 initializeViewNavigation();
-saveTransactions(transactions);
-saveCategories(categories);
 ensureDefaultTransactionDate();
 formatAmountInputValue();
 syncFilterControls();
 applyAdvancedFilterVisibility();
 bindEvents();
-render();
 
 function bindEvents() {
+  window.addEventListener("beforeunload", handlePendingDriveSaveBeforeUnload);
   transactionForm.addEventListener("submit", handleAddTransaction);
   amountInput.addEventListener("input", handleAmountInputInput);
   clearAllButton.addEventListener("click", handleClearAllTransactions);
@@ -157,13 +160,18 @@ function bindEvents() {
   googleLoginButton.addEventListener("click", handleGoogleLogin);
   googleLoginRequiredButton.addEventListener("click", handleGoogleLogin);
   googleLogoutButton.addEventListener("click", handleGoogleLogout);
-  driveSyncNowButton.addEventListener("click", () => syncCurrentDataToDrive(true));
-  driveLoadNowButton.addEventListener("click", loadCurrentDataFromDrive);
-  driveUploadLocalButton.addEventListener("click", uploadLocalDataToDrive);
 
   for (const button of pageMenuButtons) {
     button.addEventListener("click", handleSwitchView);
   }
+}
+
+function handlePendingDriveSaveBeforeUnload(event) {
+  if (!driveSavePending && !driveSyncInProgress) {
+    return;
+  }
+  event.preventDefault();
+  event.returnValue = "";
 }
 
 function initializeCollapsiblePanels() {
@@ -194,7 +202,13 @@ function persistPanelState() {
 }
 
 function loadPanelState() {
-  const rawData = localStorage.getItem(PANEL_STORAGE_KEY);
+  let rawData;
+  try {
+    rawData = localStorage.getItem(PANEL_STORAGE_KEY);
+  } catch (error) {
+    console.warn("Không thể đọc tùy chọn thu gọn/mở rộng.", error);
+    return {};
+  }
   if (!rawData) {
     return {};
   }
@@ -250,9 +264,13 @@ function applyActiveView() {
 }
 
 function loadActiveView() {
-  const savedView = localStorage.getItem(VIEW_STORAGE_KEY);
-  if (isValidView(savedView)) {
-    return savedView;
+  try {
+    const savedView = localStorage.getItem(VIEW_STORAGE_KEY);
+    if (isValidView(savedView)) {
+      return savedView;
+    }
+  } catch (error) {
+    console.warn("Không thể đọc trang giao diện gần nhất.", error);
   }
   return "overview";
 }
@@ -330,7 +348,7 @@ function handleAddTransaction(event) {
   }
 
   clearEditingTransactionState();
-  saveTransactions(transactions);
+  saveTransactions();
   render();
 
   const selectedCategoryId = selectedCategory.id;
@@ -375,7 +393,7 @@ function handleTransactionListClick(event) {
   if (editingTransactionId === id) {
     clearEditingTransactionState();
   }
-  saveTransactions(transactions);
+  saveTransactions();
   render();
 }
 
@@ -478,7 +496,7 @@ function handleClearAllTransactions() {
 
   transactions = [];
   clearEditingTransactionState();
-  saveTransactions(transactions);
+  saveTransactions();
   render();
 }
 
@@ -506,7 +524,7 @@ function handleAddCategory(event) {
   };
 
   categories = [...categories, newCategory];
-  saveCategories(categories);
+  saveCategories();
   render();
 
   categoryInput.value = newCategory.id;
@@ -539,7 +557,7 @@ function handleDeleteCategory(event) {
     filterState.categoryId = "all";
   }
 
-  saveCategories(categories);
+  saveCategories();
   render();
 }
 
@@ -633,11 +651,11 @@ async function handleImportFile(event) {
     filterState = createInitialFilterState();
     clearEditingTransactionState();
 
-    saveTransactions(transactions);
-    saveCategories(categories);
+    saveTransactions();
+    saveCategories();
     syncFilterControls();
     render();
-    alert("Nhập dữ liệu thành công.");
+    setDriveStatus("Đã nhập dữ liệu vào phiên hiện tại; đang tự động lưu lên Google Drive.");
   } catch (error) {
     console.error("Không thể nhập dữ liệu từ file.", error);
     alert("Không thể nhập dữ liệu. Hãy kiểm tra định dạng file JSON/CSV.");
@@ -1666,48 +1684,58 @@ function formatFileTimestamp(date) {
   return `${year}${month}${day}-${hour}${minute}${second}`;
 }
 
-function loadTransactions() {
-  const rawData = localStorage.getItem(TRANSACTION_STORAGE_KEY);
-  if (!rawData) {
-    return [];
-  }
-
+function readLegacyLocalData() {
   try {
-    const parsed = JSON.parse(rawData);
-    if (!Array.isArray(parsed)) {
-      console.error("Dữ liệu giao dịch trong localStorage không hợp lệ.");
-      return [];
+    const rawTransactions = localStorage.getItem(TRANSACTION_STORAGE_KEY);
+    const rawCategories = localStorage.getItem(CATEGORY_STORAGE_KEY);
+    const hasLegacyData = rawTransactions !== null || rawCategories !== null;
+    let legacyTransactions = [];
+    let categoryCandidates = [];
+
+    if (rawTransactions !== null) {
+      const parsedTransactions = JSON.parse(rawTransactions);
+      if (!Array.isArray(parsedTransactions)) {
+        throw new Error("legacy-transactions-invalid");
+      }
+      legacyTransactions = parsedTransactions.map(normalizeTransaction).filter(isValidTransaction);
     }
 
-    return parsed.map(normalizeTransaction).filter(isValidTransaction);
+    if (rawCategories !== null) {
+      const parsedCategories = JSON.parse(rawCategories);
+      if (!Array.isArray(parsedCategories)) {
+        throw new Error("legacy-categories-invalid");
+      }
+      categoryCandidates = parsedCategories;
+    }
+
+    if (categoryCandidates.length === 0) {
+      categoryCandidates = DEFAULT_CATEGORIES.map((item) => ({ ...item }));
+    }
+
+    return {
+      hasLegacyData,
+      transactions: legacyTransactions,
+      categories: buildCategoriesWithTransactions(categoryCandidates, legacyTransactions),
+    };
   } catch (error) {
-    console.error("Không thể đọc dữ liệu giao dịch.", error);
-    return [];
+    console.error("Không thể đọc dữ liệu CashFlow cũ.", error);
+    const errorName = error?.name;
+    if (errorName === "SecurityError" || errorName === "NotSupportedError" || errorName === "ReferenceError") {
+      throw new Error("legacy-local-storage-unavailable");
+    }
+    throw new Error("legacy-local-data-invalid");
   }
 }
 
-function loadCategories(existingTransactions) {
-  const rawData = localStorage.getItem(CATEGORY_STORAGE_KEY);
-  let categoryCandidates = [];
-
-  if (rawData) {
-    try {
-      const parsed = JSON.parse(rawData);
-      if (Array.isArray(parsed)) {
-        categoryCandidates = parsed;
-      } else {
-        console.error("Dữ liệu danh mục trong localStorage không hợp lệ.");
-      }
-    } catch (error) {
-      console.error("Không thể đọc dữ liệu danh mục.", error);
-    }
+function clearLegacyLocalData() {
+  try {
+    localStorage.removeItem(TRANSACTION_STORAGE_KEY);
+    localStorage.removeItem(CATEGORY_STORAGE_KEY);
+    return true;
+  } catch (error) {
+    console.warn("Không thể xóa bản dữ liệu localStorage cũ; ứng dụng sẽ không đọc hoặc ghi các khóa này nữa.", error);
+    return false;
   }
-
-  if (categoryCandidates.length === 0) {
-    categoryCandidates = DEFAULT_CATEGORIES.map((item) => ({ ...item }));
-  }
-
-  return buildCategoriesWithTransactions(categoryCandidates, existingTransactions);
 }
 
 function buildCategoriesWithTransactions(categoryCandidates, transactionList) {
@@ -1780,24 +1808,12 @@ function buildCategoriesWithTransactions(categoryCandidates, transactionList) {
   return uniqueCategories;
 }
 
-function saveTransactions(data) {
-  try {
-    localStorage.setItem(TRANSACTION_STORAGE_KEY, JSON.stringify(data));
-    scheduleDriveSync();
-  } catch (error) {
-    console.error("Không thể lưu dữ liệu giao dịch vào localStorage.", error);
-    alert("Không thể lưu dữ liệu giao dịch. Hãy kiểm tra dung lượng localStorage của trình duyệt.");
-  }
+function saveTransactions() {
+  scheduleDriveSync();
 }
 
-function saveCategories(data) {
-  try {
-    localStorage.setItem(CATEGORY_STORAGE_KEY, JSON.stringify(data));
-    scheduleDriveSync();
-  } catch (error) {
-    console.error("Không thể lưu dữ liệu danh mục vào localStorage.", error);
-    alert("Không thể lưu dữ liệu danh mục. Hãy kiểm tra dung lượng localStorage của trình duyệt.");
-  }
+function saveCategories() {
+  scheduleDriveSync();
 }
 
 function normalizeTransaction(item) {
@@ -1985,7 +2001,7 @@ function initializeGoogleSignIn() {
     .then(() => {
       googleTokenClient = window.google.accounts.oauth2.initTokenClient({
         client_id: GOOGLE_CONFIG.clientId,
-        scope: GOOGLE_CONFIG.scopes || "openid email profile https://www.googleapis.com/auth/drive.appdata",
+        scope: getGoogleScopes(),
         callback: handleGoogleTokenResponse,
         error_callback: handleGoogleIdentityServicesError,
       });
@@ -2032,29 +2048,284 @@ function handleGoogleLogin() {
 async function handleGoogleTokenResponse(tokenResponse) {
   if (tokenResponse?.error || !tokenResponse?.access_token) {
     console.error("Google token error", tokenResponse?.error || "missing-access-token");
-    setGoogleLoginStatus(getGoogleTokenErrorMessage(tokenResponse?.error), "error");
-    setDriveStatus("Đăng nhập Google không thành công.");
+    const message = getGoogleTokenErrorMessage(tokenResponse?.error);
+    if (driveDataReady) {
+      googleSyncStatusElement.textContent = "Cần cấp lại quyền Google Drive";
+      googleLoginButton.textContent = "Cấp lại quyền Drive";
+      googleLoginButton.classList.remove("hidden");
+      setDriveStatus(message);
+    } else {
+      setGoogleLoginStatus(message, "error");
+      setDriveStatus(message);
+    }
     return;
   }
 
-  googleAccessToken = tokenResponse.access_token;
-  setGoogleLoginStatus("Đăng nhập thành công. Đang kết nối Google Drive...", "success");
-  googleLoginRequiredElement.classList.add("is-hidden");
-  appShellElement.classList.remove("hidden");
-  googleLoginButton.classList.add("hidden");
-  googleLogoutButton.classList.remove("hidden");
-  driveSyncNowButton.disabled = false;
-  driveLoadNowButton.disabled = false;
-  driveUploadLocalButton.disabled = false;
-  googleSyncStatusElement.textContent = "Đang kết nối Google Drive...";
+  if (
+    typeof tokenResponse.scope === "string"
+    && !tokenResponse.scope.split(/\s+/).includes(GOOGLE_DRIVE_APPDATA_SCOPE)
+  ) {
+    const message = getDriveScopeRecoveryMessage();
+    if (driveDataReady) {
+      showInsufficientDriveScopeError();
+    } else {
+      setGoogleLoginStatus(message, "error");
+      setDriveStatus(message);
+    }
+    return;
+  }
 
-  await loadGoogleAccountProfile();
-  await initializeDriveForCurrentUser();
+  if (driveDataReady) {
+    await handleDriveReauthorization(tokenResponse);
+    return;
+  }
+
+  const accessToken = tokenResponse.access_token;
+  const sessionVersion = ++driveSessionVersion;
+  window.clearTimeout(driveSyncTimer);
+  driveSyncTimer = null;
+  driveSyncInProgress = false;
+  driveSavePending = false;
+  driveDataReady = false;
+  driveRetryDelay = 2000;
+  googleAccessToken = accessToken;
+  resetDriveAccountState();
+
+  setGoogleLoginButtonsDisabled(true);
+  setGoogleLoginStatus("Đăng nhập thành công. Đang tải dữ liệu từ Google Drive...", "loading");
+  setDriveStatus("Đang kiểm tra dữ liệu trên Google Drive...");
+
+  try {
+    await loadGoogleAccountProfile(accessToken, sessionVersion);
+    assertCurrentDriveSession(sessionVersion, accessToken);
+    await initializeDriveForCurrentUser(accessToken, sessionVersion);
+    assertCurrentDriveSession(sessionVersion, accessToken);
+
+    driveDataReady = true;
+    render();
+    googleLoginRequiredElement.classList.add("is-hidden");
+    appShellElement.classList.remove("hidden");
+    googleLoginButton.classList.add("hidden");
+    googleLoginButton.textContent = "Đăng nhập Google";
+    googleLogoutButton.classList.remove("hidden");
+    setGoogleLoginButtonsDisabled(false);
+    googleSyncStatusElement.textContent = "Drive là nơi lưu dữ liệu chính";
+    if (legacyMigrationNotCompleted) {
+      setDriveStatus("Đã tải file Drive hiện có. Dữ liệu cũ không được chuyển để tránh ghi đè và vẫn còn trên thiết bị.");
+    } else if (legacyCacheCleanupFailed) {
+      setDriveStatus("Đã tải dữ liệu Drive, nhưng không thể xóa bản cache cũ khỏi trình duyệt. Bản cũ không được sử dụng.");
+    } else {
+      setDriveStatus("Đã tải dữ liệu Drive. Mọi thay đổi sẽ tự động lưu lên Drive.");
+    }
+    setGoogleLoginStatus("Đã kết nối Google Drive.", "success");
+  } catch (error) {
+    if (isDriveSessionChangedError(error)) {
+      return;
+    }
+
+    console.error("Không thể khởi tạo dữ liệu Google Drive.", error);
+    setGoogleLoginButtonsDisabled(false);
+    if (isInsufficientDriveScopeError(error)) {
+      showInsufficientDriveScopeError();
+    } else if (error?.message === "drive-setup-cancelled") {
+      const message = "Chưa tạo dữ liệu Drive; bản dữ liệu cũ trên thiết bị chưa bị thay đổi. Đăng nhập lại để tiếp tục thiết lập.";
+      setGoogleLoginStatus(message, "error");
+      setDriveStatus(message);
+    } else if (error?.message === "legacy-local-data-invalid") {
+      const message = "Không đọc được dữ liệu CashFlow cũ trên thiết bị. Bản cũ được giữ nguyên; hãy sửa hoặc xóa dữ liệu cũ rồi thử đăng nhập lại.";
+      setGoogleLoginStatus(message, "error");
+      setDriveStatus(message);
+    } else {
+      const message = "Không thể tải hoặc khởi tạo dữ liệu trên Google Drive. Kiểm tra kết nối/quyền Drive rồi thử đăng nhập lại.";
+      setGoogleLoginStatus(message, "error");
+      setDriveStatus(message);
+    }
+  }
+}
+
+async function handleDriveReauthorization(tokenResponse) {
+  const sessionVersion = driveSessionVersion;
+  const currentToken = googleAccessToken;
+  setGoogleLoginStatus("Đang xác minh lại quyền Google Drive...", "loading");
+
+  try {
+    const profile = await fetchGoogleAccountProfile(tokenResponse.access_token);
+    if (sessionVersion !== driveSessionVersion || currentToken !== googleAccessToken) {
+      return;
+    }
+    if (!googleAccountId || profile.sub !== googleAccountId) {
+      window.google.accounts.oauth2.revoke(tokenResponse.access_token, () => {});
+      const message = "Chọn cùng một tài khoản Google đã mở CashFlow rồi thử cấp lại quyền.";
+      googleSyncStatusElement.textContent = "Tài khoản Google không khớp";
+      setDriveStatus(message);
+      setGoogleLoginStatus(message, "error");
+      return;
+    }
+
+    googleAccessToken = tokenResponse.access_token;
+    googleLoginButton.classList.add("hidden");
+    googleLoginButton.textContent = "Đăng nhập Google";
+    googleSyncStatusElement.textContent = "Đang thử lưu lại dữ liệu lên Drive...";
+    setDriveStatus("Đã cấp lại quyền; đang thử lưu thay đổi lên Drive.");
+    driveSavePending = true;
+    driveRetryDelay = 2000;
+    scheduleDriveSync(0);
+    setGoogleLoginStatus("Đã cấp lại quyền. Đang lưu thay đổi lên Google Drive...", "success");
+  } catch (error) {
+    if (sessionVersion !== driveSessionVersion || currentToken !== googleAccessToken) {
+      return;
+    }
+    console.error("Không thể xác minh lại tài khoản Google.", error);
+    const message = "Không xác minh được tài khoản để cấp lại quyền. Hãy đăng xuất rồi đăng nhập đúng tài khoản Drive.";
+    googleSyncStatusElement.textContent = "Không thể xác minh lại tài khoản";
+    setDriveStatus(message);
+    setGoogleLoginStatus(message, "error");
+  }
+}
+
+async function fetchGoogleAccountProfile(accessToken) {
+  const response = await fetch(`${GOOGLE_DRIVE_API}/oauth2/v3/userinfo`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!response.ok) {
+    throw new Error(`Profile request failed: ${response.status}`);
+  }
+  return response.json();
+}
+
+function assertCurrentDriveSession(sessionVersion, accessToken) {
+  if (sessionVersion !== driveSessionVersion || accessToken !== googleAccessToken) {
+    throw new Error("drive-session-changed");
+  }
+}
+
+function isDriveSessionChangedError(error) {
+  return error?.message === "drive-session-changed";
+}
+
+async function loadGoogleAccountProfile(accessToken, sessionVersion) {
+  try {
+    const profile = await fetchGoogleAccountProfile(accessToken);
+    assertCurrentDriveSession(sessionVersion, accessToken);
+    googleAccountId = profile.sub || null;
+    googleAccountNameElement.textContent = profile.email || profile.name || "Đã đăng nhập Google";
+  } catch (error) {
+    if (isDriveSessionChangedError(error)) {
+      throw error;
+    }
+    console.error("Không thể tải thông tin tài khoản Google.", error);
+    googleAccountNameElement.textContent = "Đã đăng nhập Google";
+  }
+}
+
+function resetDriveAccountState() {
+  transactions = [];
+  categories = DEFAULT_CATEGORIES.map((item) => ({ ...item }));
+  filterState = createInitialFilterState();
+  editingTransactionId = null;
+  googleAccountId = null;
+  googleDriveFileId = null;
+  driveDataReady = false;
+  driveSavePending = false;
+  legacyCacheCleanupFailed = false;
+  legacyMigrationNotCompleted = false;
+}
+
+async function initializeDriveForCurrentUser(accessToken, sessionVersion) {
+  let existingFileId = await findDriveDataFile(null, sessionVersion, accessToken);
+  assertCurrentDriveSession(sessionVersion, accessToken);
+
+  if (existingFileId) {
+    googleDriveFileId = existingFileId;
+    const remotePayload = await downloadDriveDataFile(existingFileId, sessionVersion, accessToken);
+    assertCurrentDriveSession(sessionVersion, accessToken);
+    applyRemotePayload(remotePayload);
+    legacyCacheCleanupFailed = !clearLegacyLocalData();
+    return;
+  }
+
+  let legacyData;
+  try {
+    legacyData = readLegacyLocalData();
+  } catch (error) {
+    if (error?.message === "legacy-local-storage-unavailable") {
+      const startEmpty = window.confirm(
+        "Trình duyệt không cho đọc dữ liệu cũ trên thiết bị. Bạn muốn tạo file Drive mới với danh mục mặc định và giao dịch trống? Dữ liệu cũ, nếu có, sẽ không được dùng.",
+      );
+      if (!startEmpty) {
+        throw new Error("drive-setup-cancelled");
+      }
+      legacyData = { hasLegacyData: false, transactions: [], categories: [] };
+    } else if (error?.message === "legacy-local-data-invalid") {
+      const startEmpty = window.confirm(
+        "Dữ liệu CashFlow cũ trên thiết bị không đọc được. Bạn muốn tạo file Drive mới, bắt đầu trống và xóa bản cũ sau khi Drive lưu thành công?",
+      );
+      if (!startEmpty) {
+        throw new Error("drive-setup-cancelled");
+      }
+      legacyData = { hasLegacyData: false, transactions: [], categories: [] };
+    } else {
+      throw error;
+    }
+  }
+
+  let initialPayload = {
+    transactions: [],
+    categories: DEFAULT_CATEGORIES.map((item) => ({ ...item })),
+  };
+  let migrateLegacyData = false;
+  if (legacyData.hasLegacyData) {
+    migrateLegacyData = window.confirm(
+      `Tìm thấy dữ liệu CashFlow cũ trên thiết bị này. Dữ liệu cũ không gắn với tài khoản Google; chỉ chọn OK nếu đây là dữ liệu của ${googleAccountNameElement.textContent}. OK: chuyển dữ liệu lên Drive. Hủy: bắt đầu bằng danh mục mặc định và dữ liệu trống; bản cũ trên thiết bị sẽ được xóa sau khi Drive lưu thành công. Nếu đã có file trên Drive, ứng dụng sẽ dùng file đó và không ghi đè.`,
+    );
+    if (migrateLegacyData) {
+      initialPayload = {
+        transactions: legacyData.transactions,
+        categories: legacyData.categories,
+      };
+    }
+  }
+
+  assertCurrentDriveSession(sessionVersion, accessToken);
+  existingFileId = await findDriveDataFile(null, sessionVersion, accessToken);
+  assertCurrentDriveSession(sessionVersion, accessToken);
+  if (existingFileId) {
+    googleDriveFileId = existingFileId;
+    const remotePayload = await downloadDriveDataFile(existingFileId, sessionVersion, accessToken);
+    assertCurrentDriveSession(sessionVersion, accessToken);
+    applyRemotePayload(remotePayload);
+    if (legacyData.hasLegacyData && migrateLegacyData) {
+      legacyMigrationNotCompleted = true;
+      legacyCacheCleanupFailed = true;
+    } else {
+      legacyCacheCleanupFailed = !clearLegacyLocalData();
+    }
+    return;
+  }
+
+  googleDriveFileId = await createDriveDataFile(initialPayload, sessionVersion, accessToken);
+  assertCurrentDriveSession(sessionVersion, accessToken);
+  applyRemotePayload(initialPayload);
+  legacyCacheCleanupFailed = !clearLegacyLocalData();
 }
 
 function isGoogleClientIdConfigured() {
   return typeof GOOGLE_CONFIG.clientId === "string"
     && GOOGLE_CONFIG.clientId.trim().endsWith(".apps.googleusercontent.com");
+}
+
+function getGoogleScopes() {
+  const configuredScopes = typeof GOOGLE_CONFIG.scopes === "string" && GOOGLE_CONFIG.scopes.trim()
+    ? GOOGLE_CONFIG.scopes.trim().split(/\s+/)
+    : [];
+  const allowedConfiguredScopes = configuredScopes.filter((scope) => (
+    !scope.startsWith("https://www.googleapis.com/auth/drive")
+    || scope === GOOGLE_DRIVE_APPDATA_SCOPE
+  ));
+  if (allowedConfiguredScopes.length !== configuredScopes.length) {
+    console.warn("Ignoring broader Google Drive scopes; CashFlow only needs drive.appdata.");
+  }
+  return [...new Set(["openid", "email", "profile", ...allowedConfiguredScopes, GOOGLE_DRIVE_APPDATA_SCOPE])].join(" ");
 }
 
 function loadGoogleIdentityServices() {
@@ -2147,80 +2418,58 @@ function getGoogleTokenErrorMessage(error) {
   return "Google từ chối yêu cầu đăng nhập. Kiểm tra OAuth Client ID, Authorized JavaScript origins, màn hình đồng ý OAuth và Google Drive API.";
 }
 
-async function loadGoogleAccountProfile() {
-  try {
-    const response = await fetch(`${GOOGLE_DRIVE_API}/oauth2/v3/userinfo`, {
-      headers: { Authorization: `Bearer ${googleAccessToken}` },
-    });
-    if (!response.ok) {
-      throw new Error(`Profile request failed: ${response.status}`);
-    }
+function getDriveScopeRecoveryMessage() {
+  return "Google chưa cấp quyền drive.appdata cho CashFlow. Hãy cấp lại quyền và chấp thuận Google Drive; nếu vẫn lỗi, xóa kết nối CashFlow trong Google Account → Security → Your connections to third-party apps and services, tải lại trang rồi cấp quyền lại.";
+}
 
-    const profile = await response.json();
-    googleAccountNameElement.textContent = profile.email || profile.name || "Đã đăng nhập Google";
-  } catch (error) {
-    console.error("Không thể tải thông tin tài khoản Google.", error);
-    googleAccountNameElement.textContent = "Đã đăng nhập Google";
+function isInsufficientDriveScopeError(error) {
+  return error?.message === "drive-access-token-scope-insufficient";
+}
+
+function showInsufficientDriveScopeError() {
+  googleSyncStatusElement.textContent = "Cần cấp lại quyền Google Drive";
+  const message = getDriveScopeRecoveryMessage();
+  setDriveStatus(message);
+  if (driveDataReady) {
+    googleLoginButton.textContent = "Cấp lại quyền Drive";
+    googleLoginButton.classList.remove("hidden");
+    setGoogleLoginStatus(message, "error");
+  } else {
+    setGoogleLoginStatus(message, "error");
   }
 }
 
-function handleGoogleLogout() {
+async function handleGoogleLogout() {
+  if (driveDataReady && (driveSavePending || driveSyncTimer) && !driveSyncInProgress) {
+    window.clearTimeout(driveSyncTimer);
+    driveSyncTimer = null;
+    await syncCurrentDataToDrive();
+  }
+  if (driveSavePending || driveSyncInProgress) {
+    const confirmed = window.confirm("Một số thay đổi có thể chưa được lưu lên Google Drive. Đăng xuất vẫn tiếp tục và những thay đổi chưa lưu có thể mất. Bạn muốn đăng xuất?");
+    if (!confirmed) {
+      return;
+    }
+  }
+
   if (googleAccessToken && window.google?.accounts?.oauth2) {
     window.google.accounts.oauth2.revoke(googleAccessToken, () => {});
   }
 
+  driveSessionVersion += 1;
+  window.clearTimeout(driveSyncTimer);
+  driveSyncTimer = null;
   googleAccessToken = null;
-  googleDriveFileId = null;
+  resetDriveAccountState();
+  driveSyncInProgress = false;
+  googleLoginButton.textContent = "Đăng nhập Google";
   googleLoginButton.classList.remove("hidden");
   googleLogoutButton.classList.add("hidden");
-  driveSyncNowButton.disabled = true;
-  driveLoadNowButton.disabled = true;
-  driveUploadLocalButton.disabled = true;
   googleLoginRequiredElement.classList.remove("is-hidden");
   appShellElement.classList.add("hidden");
   googleAccountNameElement.textContent = "Chưa đăng nhập Google";
-  googleSyncStatusElement.textContent = "Dữ liệu đang lưu trên máy";
-  setDriveStatus("Đăng nhập Google để đồng bộ dữ liệu riêng cho tài khoản của bạn.");
-}
-
-async function initializeDriveForCurrentUser() {
-  try {
-    googleDriveFileId = await findDriveDataFile();
-
-    if (!googleDriveFileId) {
-      await syncCurrentDataToDrive(true);
-      setDriveStatus("Đã tạo dữ liệu sao lưu trên Google Drive.");
-      return;
-    }
-
-    const remotePayload = await downloadDriveDataFile(googleDriveFileId);
-    if (!remotePayload) {
-      await syncCurrentDataToDrive(true);
-      return;
-    }
-
-    const localPayload = createDrivePayload();
-    const remoteHasData = remotePayload.transactions?.length || remotePayload.categories?.length;
-    const localHasData = localPayload.transactions?.length || localPayload.categories?.length;
-
-    if (localHasData && remoteHasData && !payloadsEqual(localPayload, remotePayload)) {
-      const useRemote = window.confirm(
-        "Tìm thấy dữ liệu khác nhau giữa máy và Google Drive.\n\nOK: dùng dữ liệu trên Google Drive\nHủy: giữ dữ liệu máy và ghi đè lên Drive",
-      );
-      if (useRemote) {
-        applyRemotePayload(remotePayload);
-      } else {
-        await syncCurrentDataToDrive(true);
-      }
-    } else if (remoteHasData) {
-      applyRemotePayload(remotePayload);
-    } else {
-      await syncCurrentDataToDrive(true);
-    }
-  } catch (error) {
-    console.error("Không thể khởi tạo Google Drive.", error);
-    setDriveStatus("Không thể truy cập Google Drive. Thử đăng nhập lại.");
-  }
+  googleSyncStatusElement.textContent = "Dữ liệu được lưu trên Google Drive";
+  setDriveStatus("Đăng nhập Google để tải dữ liệu từ Drive.");
 }
 
 function createDrivePayload() {
@@ -2232,131 +2481,134 @@ function createDrivePayload() {
   };
 }
 
-function payloadsEqual(a, b) {
-  const normalizePayload = (payload) => JSON.stringify({
-    transactions: payload.transactions || [],
-    categories: payload.categories || [],
-  });
-  return normalizePayload(a) === normalizePayload(b);
-}
-
-function scheduleDriveSync() {
-  if (!googleAccessToken) {
+function scheduleDriveSync(delay = 650) {
+  if (!driveDataReady || !googleAccessToken) {
+    const message = "Chưa tải được dữ liệu Google Drive; thay đổi chưa được lưu.";
+    console.error(message);
+    googleSyncStatusElement.textContent = message;
+    setDriveStatus(message);
     return;
   }
 
+  driveSavePending = true;
   window.clearTimeout(driveSyncTimer);
-  googleSyncStatusElement.textContent = "Đang chờ đồng bộ...";
-  driveSyncTimer = window.setTimeout(() => syncCurrentDataToDrive(false), 700);
-}
-
-async function syncCurrentDataToDrive(manual) {
-  if (!googleAccessToken) {
-    if (manual) {
-      alert("Vui lòng đăng nhập Google trước.");
-    }
-    return;
-  }
+  googleSyncStatusElement.textContent = "Đang chờ lưu lên Google Drive...";
+  setDriveStatus("Thay đổi sẽ tự động lưu lên Google Drive.");
   if (driveSyncInProgress) {
     return;
   }
 
+  driveSyncTimer = window.setTimeout(() => {
+    driveSyncTimer = null;
+    void syncCurrentDataToDrive();
+  }, delay);
+}
+
+function scheduleDriveRetry() {
+  window.clearTimeout(driveSyncTimer);
+  const retryDelay = driveRetryDelay;
+  driveRetryDelay = Math.min(driveRetryDelay * 2, 30000);
+  googleSyncStatusElement.textContent = `Lưu Drive thất bại; sẽ tự thử lại sau ${Math.round(retryDelay / 1000)} giây`;
+  driveSyncTimer = window.setTimeout(() => {
+    driveSyncTimer = null;
+    void syncCurrentDataToDrive();
+  }, retryDelay);
+}
+
+async function syncCurrentDataToDrive() {
+  if (!driveDataReady || !googleAccessToken) {
+    return false;
+  }
+  if (driveSyncInProgress) {
+    driveSavePending = true;
+    return false;
+  }
+
   driveSyncInProgress = true;
-  setDriveStatus("Đang đồng bộ với Google Drive...");
+  const sessionVersion = driveSessionVersion;
+  const accessToken = googleAccessToken;
 
   try {
-    googleDriveFileId = await findDriveDataFile(googleDriveFileId);
-    const payload = createDrivePayload();
+    while (driveSavePending) {
+      driveSavePending = false;
+      const payload = createDrivePayload();
+      const existingFileId = await findDriveDataFile(googleDriveFileId, sessionVersion, accessToken);
+      assertCurrentDriveSession(sessionVersion, accessToken);
 
-    if (googleDriveFileId) {
-      await updateDriveDataFile(googleDriveFileId, payload);
-    } else {
-      googleDriveFileId = await createDriveDataFile(payload);
+      if (existingFileId) {
+        googleDriveFileId = existingFileId;
+        await updateDriveDataFile(googleDriveFileId, payload, sessionVersion, accessToken);
+      } else {
+        googleDriveFileId = await createDriveDataFile(payload, sessionVersion, accessToken);
+      }
+      assertCurrentDriveSession(sessionVersion, accessToken);
     }
 
+    driveRetryDelay = 2000;
     const timeText = new Intl.DateTimeFormat("vi-VN", {
       hour: "2-digit",
       minute: "2-digit",
       second: "2-digit",
     }).format(new Date());
-    googleSyncStatusElement.textContent = `Đã đồng bộ Drive lúc ${timeText}`;
-    setDriveStatus("Dữ liệu đã được lưu an toàn trong appDataFolder của tài khoản Google.");
+    googleSyncStatusElement.textContent = `Đã lưu Drive lúc ${timeText}`;
+    setDriveStatus("Dữ liệu đã được lưu trên Google Drive.");
+    return true;
   } catch (error) {
-    console.error("Không thể đồng bộ Google Drive.", error);
-    googleSyncStatusElement.textContent = "Đồng bộ Drive thất bại";
-    setDriveStatus("Không thể đồng bộ. Kiểm tra quyền Google Drive và thử lại.");
+    if (isDriveSessionChangedError(error) || sessionVersion !== driveSessionVersion) {
+      return false;
+    }
+
+    console.error("Không thể tự động lưu Google Drive.", error);
+    driveSavePending = true;
+    if (isInsufficientDriveScopeError(error)) {
+      showInsufficientDriveScopeError();
+    } else {
+      setDriveStatus("Không thể lưu thay đổi lên Google Drive. Dữ liệu chưa được xác nhận là đã lưu.");
+      scheduleDriveRetry();
+    }
+    return false;
   } finally {
-    driveSyncInProgress = false;
-  }
-}
-
-async function uploadLocalDataToDrive() {
-  if (!googleAccessToken) {
-    alert("Vui lòng đăng nhập Google trước.");
-    return;
-  }
-
-  if (!window.confirm("Tải dữ liệu cũ đang lưu trên máy lên Google Drive? Dữ liệu Drive hiện tại có thể bị thay thế.")) {
-    return;
-  }
-
-  await syncCurrentDataToDrive(true);
-}
-
-async function loadCurrentDataFromDrive() {
-  if (!googleAccessToken) {
-    alert("Vui lòng đăng nhập Google trước.");
-    return;
-  }
-
-  try {
-    googleDriveFileId = await findDriveDataFile(googleDriveFileId);
-    if (!googleDriveFileId) {
-      alert("Chưa có dữ liệu trên Google Drive.");
-      return;
+    if (sessionVersion === driveSessionVersion) {
+      driveSyncInProgress = false;
+      if (driveSavePending && !driveSyncTimer) {
+        if (googleSyncStatusElement.textContent !== "Cần cấp lại quyền Google Drive") {
+          scheduleDriveSync(0);
+        }
+      }
     }
-
-    const remotePayload = await downloadDriveDataFile(googleDriveFileId);
-    if (!remotePayload) {
-      throw new Error("Drive file content is empty");
-    }
-
-    if (!window.confirm("Tải dữ liệu từ Google Drive thay thế dữ liệu đang lưu trên máy?")) {
-      return;
-    }
-
-    applyRemotePayload(remotePayload);
-  } catch (error) {
-    console.error("Không thể tải dữ liệu Drive.", error);
-    setDriveStatus("Không thể tải dữ liệu từ Google Drive.");
   }
 }
 
 function applyRemotePayload(payload) {
-  transactions = Array.isArray(payload.transactions)
-    ? payload.transactions.map(normalizeTransaction).filter(isValidTransaction)
-    : [];
+  if (!payload || !Array.isArray(payload.transactions) || !Array.isArray(payload.categories)) {
+    throw new Error("drive-data-payload-invalid");
+  }
+
+  transactions = payload.transactions.map(normalizeTransaction).filter(isValidTransaction);
   categories = buildCategoriesWithTransactions(
-    Array.isArray(payload.categories) ? payload.categories : [],
+    payload.categories,
     transactions,
   );
 
-  localStorage.setItem(TRANSACTION_STORAGE_KEY, JSON.stringify(transactions));
-  localStorage.setItem(CATEGORY_STORAGE_KEY, JSON.stringify(categories));
   syncFilterControls();
-  render();
-  setDriveStatus("Đã tải dữ liệu từ Google Drive.");
-  googleSyncStatusElement.textContent = "Đã đồng bộ từ Google Drive";
 }
 
-async function findDriveDataFile(preferredFileId) {
+async function findDriveDataFile(preferredFileId, sessionVersion, accessToken) {
   if (preferredFileId) {
     try {
-      const checkResponse = await driveFetch(`${GOOGLE_DRIVE_API}/drive/v3/files/${encodeURIComponent(preferredFileId)}?fields=id,name`, {});
+      const checkResponse = await driveFetch(
+        `${GOOGLE_DRIVE_API}/drive/v3/files/${encodeURIComponent(preferredFileId)}?fields=id,name`,
+        {},
+        sessionVersion,
+        accessToken,
+      );
       if (checkResponse.ok) {
         return preferredFileId;
       }
     } catch (error) {
+      if (isInsufficientDriveScopeError(error) || isDriveSessionChangedError(error)) {
+        throw error;
+      }
       console.error("Không thể kiểm tra file Drive ưu tiên.", error);
     }
   }
@@ -2365,28 +2617,35 @@ async function findDriveDataFile(preferredFileId) {
   const response = await driveFetch(
     `${GOOGLE_DRIVE_API}/drive/v3/files?spaces=appDataFolder&q=${query}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime desc&pageSize=10`,
     {},
+    sessionVersion,
+    accessToken,
   );
   if (!response.ok) {
     throw new Error(`Drive list failed: ${response.status}`);
   }
 
   const result = await response.json();
+  assertCurrentDriveSession(sessionVersion, accessToken);
   return result.files?.[0]?.id || null;
 }
 
-async function downloadDriveDataFile(fileId) {
+async function downloadDriveDataFile(fileId, sessionVersion, accessToken) {
   const response = await driveFetch(
     `${GOOGLE_DRIVE_API}/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
     {},
+    sessionVersion,
+    accessToken,
   );
   if (!response.ok) {
     throw new Error(`Drive download failed: ${response.status}`);
   }
 
-  return response.json();
+  const payload = await response.json();
+  assertCurrentDriveSession(sessionVersion, accessToken);
+  return payload;
 }
 
-async function createDriveDataFile(payload) {
+async function createDriveDataFile(payload, sessionVersion, accessToken) {
   const boundary = `cashflow_${Date.now()}_${Math.random().toString(16).slice(2)}`;
   const metadata = JSON.stringify({
     name: DRIVE_FILE_NAME,
@@ -2402,20 +2661,29 @@ async function createDriveDataFile(payload) {
     `${JSON.stringify(payload)}\r\n` +
     `--${boundary}--`;
 
-  const response = await driveFetch(`${GOOGLE_DRIVE_API}/upload/drive/v3/files?uploadType=multipart&fields=id`, {
-    method: "POST",
-    headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
-    body,
-  });
+  const response = await driveFetch(
+    `${GOOGLE_DRIVE_API}/upload/drive/v3/files?uploadType=multipart&fields=id`,
+    {
+      method: "POST",
+      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+      body,
+    },
+    sessionVersion,
+    accessToken,
+  );
   if (!response.ok) {
     throw new Error(`Drive create failed: ${response.status}`);
   }
 
   const result = await response.json();
+  assertCurrentDriveSession(sessionVersion, accessToken);
+  if (typeof result.id !== "string" || !result.id) {
+    throw new Error("Drive create response did not contain a file ID");
+  }
   return result.id;
 }
 
-async function updateDriveDataFile(fileId, payload) {
+async function updateDriveDataFile(fileId, payload, sessionVersion, accessToken) {
   const response = await driveFetch(
     `${GOOGLE_DRIVE_API}/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media`,
     {
@@ -2423,20 +2691,55 @@ async function updateDriveDataFile(fileId, payload) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     },
+    sessionVersion,
+    accessToken,
   );
   if (!response.ok) {
     throw new Error(`Drive update failed: ${response.status}`);
   }
 }
 
-function driveFetch(url, options) {
-  return fetch(url, {
+async function driveFetch(url, options, sessionVersion, accessToken) {
+  assertCurrentDriveSession(sessionVersion, accessToken);
+  const response = await fetch(url, {
     ...options,
     headers: {
       ...(options.headers || {}),
       Authorization: `Bearer ${googleAccessToken}`,
     },
   });
+  assertCurrentDriveSession(sessionVersion, accessToken);
+  if (response.status === 403) {
+    const insufficientScope = await responseHasInsufficientDriveScope(response);
+    assertCurrentDriveSession(sessionVersion, accessToken);
+    if (insufficientScope) {
+      throw new Error("drive-access-token-scope-insufficient");
+    }
+  }
+  return response;
+}
+
+async function responseHasInsufficientDriveScope(response) {
+  let payload;
+  try {
+    payload = await response.clone().json();
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return false;
+    }
+    throw error;
+  }
+
+  const apiError = payload?.error;
+  const details = Array.isArray(apiError?.details) ? apiError.details : [];
+  const hasScopeReason = details.some((detail) => detail?.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT");
+  const errorText = [
+    apiError?.status,
+    apiError?.message,
+    ...details.flatMap((detail) => [detail?.reason, detail?.message]),
+  ].filter(Boolean).join(" ");
+
+  return hasScopeReason || /ACCESS_TOKEN_SCOPE_INSUFFICIENT|INSUFFICIENT AUTHENTICATION SCOPES/i.test(errorText);
 }
 
 function setDriveStatus(message) {
