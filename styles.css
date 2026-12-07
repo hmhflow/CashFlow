@@ -193,6 +193,46 @@ body {
   line-height: 1.45;
 }
 
+.google-login-required {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: linear-gradient(180deg, #9fd8ff 0%, #eef8ff 100%);
+}
+
+.google-login-required.is-hidden {
+  display: none;
+}
+
+.google-login-card {
+  width: min(440px, 100%);
+  display: grid;
+  gap: 12px;
+  padding: 28px;
+  border: 1px solid #fff;
+  border-radius: 22px;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.16);
+  text-align: center;
+}
+
+.google-login-card h2,
+.google-login-card p {
+  margin: 0;
+}
+
+.google-login-card p:not(.eyebrow) {
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.google-login-card button {
+  margin-top: 6px;
+}
+
 .hero-actions {
   display: grid;
   justify-items: end;

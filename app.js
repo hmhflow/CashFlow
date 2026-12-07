@@ -84,11 +84,15 @@ const transactionListElement = document.getElementById("transaction-list");
 const clearAllButton = document.getElementById("clear-all");
 
 const googleLoginButton = document.getElementById("google-login");
+const googleLoginRequiredElement = document.getElementById("google-login-required");
+const googleLoginRequiredButton = document.getElementById("google-login-required-button");
+const appShellElement = document.getElementById("app-shell");
 const googleLogoutButton = document.getElementById("google-logout");
 const googleAccountNameElement = document.getElementById("google-account-name");
 const googleSyncStatusElement = document.getElementById("google-sync-status");
 const driveSyncNowButton = document.getElementById("drive-sync-now");
 const driveLoadNowButton = document.getElementById("drive-load-now");
+const driveUploadLocalButton = document.getElementById("drive-upload-local");
 const driveBackupStatusElement = document.getElementById("drive-backup-status");
 
 let expenseCategoryChart;
@@ -148,9 +152,11 @@ function bindEvents() {
   importTriggerButton.addEventListener("click", handleOpenImportDialog);
   importFileInput.addEventListener("change", handleImportFile);
   googleLoginButton.addEventListener("click", handleGoogleLogin);
+  googleLoginRequiredButton.addEventListener("click", handleGoogleLogin);
   googleLogoutButton.addEventListener("click", handleGoogleLogout);
   driveSyncNowButton.addEventListener("click", () => syncCurrentDataToDrive(true));
   driveLoadNowButton.addEventListener("click", loadCurrentDataFromDrive);
+  driveUploadLocalButton.addEventListener("click", uploadLocalDataToDrive);
 
   for (const button of pageMenuButtons) {
     button.addEventListener("click", handleSwitchView);
@@ -1967,7 +1973,7 @@ function initializeGoogleSignIn() {
 
   googleTokenClient = window.google.accounts.oauth2.initTokenClient({
     client_id: GOOGLE_CONFIG.clientId,
-    scope: GOOGLE_CONFIG.scopes || "https://www.googleapis.com/auth/drive.appdata",
+    scope: GOOGLE_CONFIG.scopes || "openid email profile https://www.googleapis.com/auth/drive.appdata",
     callback: handleGoogleTokenResponse,
     error_callback: (error) => {
       console.error("Google login error", error);
@@ -1994,10 +2000,13 @@ async function handleGoogleTokenResponse(tokenResponse) {
   }
 
   googleAccessToken = tokenResponse.access_token;
+  googleLoginRequiredElement.classList.add("is-hidden");
+  appShellElement.classList.remove("hidden");
   googleLoginButton.classList.add("hidden");
   googleLogoutButton.classList.remove("hidden");
   driveSyncNowButton.disabled = false;
   driveLoadNowButton.disabled = false;
+  driveUploadLocalButton.disabled = false;
   googleSyncStatusElement.textContent = "Đang kết nối Google Drive...";
 
   await loadGoogleAccountProfile();
@@ -2032,6 +2041,9 @@ function handleGoogleLogout() {
   googleLogoutButton.classList.add("hidden");
   driveSyncNowButton.disabled = true;
   driveLoadNowButton.disabled = true;
+  driveUploadLocalButton.disabled = true;
+  googleLoginRequiredElement.classList.remove("is-hidden");
+  appShellElement.classList.add("hidden");
   googleAccountNameElement.textContent = "Chưa đăng nhập Google";
   googleSyncStatusElement.textContent = "Dữ liệu đang lưu trên máy";
   setDriveStatus("Đăng nhập Google để đồng bộ dữ liệu riêng cho tài khoản của bạn.");
@@ -2142,6 +2154,19 @@ async function syncCurrentDataToDrive(manual) {
   } finally {
     driveSyncInProgress = false;
   }
+}
+
+async function uploadLocalDataToDrive() {
+  if (!googleAccessToken) {
+    alert("Vui lòng đăng nhập Google trước.");
+    return;
+  }
+
+  if (!window.confirm("Tải dữ liệu cũ đang lưu trên máy lên Google Drive? Dữ liệu Drive hiện tại có thể bị thay thế.")) {
+    return;
+  }
+
+  await syncCurrentDataToDrive(true);
 }
 
 async function loadCurrentDataFromDrive() {

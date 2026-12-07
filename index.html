@@ -11,6 +11,15 @@
   <script src="app.js" defer></script>
 </head>
 <body>
+  <section id="google-login-required" class="google-login-required" role="dialog" aria-modal="true">
+    <div class="google-login-card">
+      <p class="eyebrow">ĐỒNG BỘ GOOGLE DRIVE</p>
+      <h2>Đăng nhập để sử dụng ứng dụng</h2>
+      <p>Dữ liệu của bạn sẽ được lưu riêng trong Google Drive theo tài khoản đã đăng nhập.</p>
+      <button id="google-login-required-button" type="button">Đăng nhập bằng Google</button>
+    </div>
+  </section>
+
   <div class="sky-scene" aria-hidden="true">
     <div class="cloud cloud-1"></div>
     <div class="cloud cloud-2"></div>
@@ -27,7 +36,7 @@
     </div>
   </div>
 
-  <main class="app">
+  <main id="app-shell" class="app hidden">
     <header class="hero">
       <div>
         <p class="eyebrow">PERSONAL CASH FLOW</p>
@@ -288,7 +297,8 @@
           </div>
           <div class="backup-actions">
             <button id="drive-sync-now" class="ghost" type="button" disabled>Đồng bộ ngay</button>
-            <button id="drive-load-now" class="ghost" type="button" disabled>Tải dữ liệu Drive</button>
+            <button id="drive-load-now" class="ghost" type="button" disabled>Tải dữ liệu từ Drive</button>
+            <button id="drive-upload-local" class="ghost" type="button" disabled>Tải dữ liệu cũ/máy lên Drive</button>
           </div>
         </div>
         <div class="backup-actions">
