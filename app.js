@@ -2,6 +2,7 @@ const TRANSACTION_STORAGE_KEY = "cashflow.transactions.v1";
 const CATEGORY_STORAGE_KEY = "cashflow.categories.v1";
 const PANEL_STORAGE_KEY = "cashflow.panels.v1";
 const VIEW_STORAGE_KEY = "cashflow.active-view.v1";
+const GOOGLE_SIGNIN_PREFERENCE_KEY = "cashflow.google.signin-preferred.v1";
 
 const DEFAULT_CATEGORIES = [
   { id: "cat-salary", name: "Nhận lương", type: "income" },
@@ -99,6 +100,9 @@ let cashflowChart;
 let googleTokenClient = null;
 let googleIdentityServicesLoadPromise = null;
 let googleIdentityServicesLoading = false;
+let silentSignInAttempt = false;
+let silentSignInTimer = null;
+let driveSilentRecoveryAttempted = false;
 let googleAccessToken = null;
 let googleAccountId = null;
 let googleDriveFileId = null;
@@ -2006,7 +2010,11 @@ function initializeGoogleSignIn() {
         error_callback: handleGoogleIdentityServicesError,
       });
       setGoogleLoginButtonsDisabled(false);
-      setGoogleLoginStatus("Đã sẵn sàng. Nhấn nút bên dưới để đăng nhập.", "success");
+      if (hasGoogleSignInPreference()) {
+        attemptSilentGoogleToken("Đang thử khôi phục phiên Google...");
+      } else {
+        setGoogleLoginStatus("Đã sẵn sàng. Nhấn nút bên dưới để đăng nhập.", "success");
+      }
     })
     .catch((error) => {
       googleTokenClient = null;
@@ -2035,10 +2043,21 @@ function handleGoogleLogin() {
     return;
   }
 
+  const needsConsent = googleLoginButton.textContent.toLowerCase().includes("cấp lại quyền")
+    || googleLoginRequiredButton.textContent.toLowerCase().includes("cấp lại quyền");
+  if (googleAccessToken && !driveDataReady && !needsConsent) {
+    void initializeAuthenticatedDriveSession(googleAccessToken);
+    return;
+  }
+
   setGoogleLoginStatus("Đang mở cửa sổ đăng nhập Google...", "loading");
   setDriveStatus("Đang chờ bạn cấp quyền Google...");
   try {
-    googleTokenClient.requestAccessToken({ prompt: "consent" });
+    silentSignInAttempt = false;
+    driveSilentRecoveryAttempted = false;
+    window.clearTimeout(silentSignInTimer);
+    const prompt = needsConsent || !hasGoogleSignInPreference() ? "consent" : "";
+    googleTokenClient.requestAccessToken({ prompt });
   } catch (error) {
     console.error("Không thể mở cửa sổ đăng nhập Google.", error);
     setGoogleLoginStatus(getGooglePopupErrorMessage(error), "error");
@@ -2046,17 +2065,32 @@ function handleGoogleLogin() {
 }
 
 async function handleGoogleTokenResponse(tokenResponse) {
+  const wasSilentSignInAttempt = silentSignInAttempt;
+  silentSignInAttempt = false;
+  driveSilentRecoveryAttempted = wasSilentSignInAttempt;
+  window.clearTimeout(silentSignInTimer);
+  silentSignInTimer = null;
   if (tokenResponse?.error || !tokenResponse?.access_token) {
     console.error("Google token error", tokenResponse?.error || "missing-access-token");
-    const message = getGoogleTokenErrorMessage(tokenResponse?.error);
-    if (driveDataReady) {
-      googleSyncStatusElement.textContent = "Cần cấp lại quyền Google Drive";
-      googleLoginButton.textContent = "Cấp lại quyền Drive";
-      googleLoginButton.classList.remove("hidden");
-      setDriveStatus(message);
+    if (wasSilentSignInAttempt) {
+      if (driveDataReady) {
+        googleAccessToken = null;
+        showDriveReauthenticationRequired("Google cần xác nhận lại phiên. Nhấn nút đăng nhập để tiếp tục.");
+      } else {
+        setGoogleLoginButtonsDisabled(false);
+        setGoogleLoginStatus("Google cần bạn xác nhận đăng nhập. Nhấn nút bên dưới để tiếp tục.", "error");
+      }
     } else {
-      setGoogleLoginStatus(message, "error");
-      setDriveStatus(message);
+      const message = getGoogleTokenErrorMessage(tokenResponse?.error);
+      if (driveDataReady) {
+        googleSyncStatusElement.textContent = "Cần cấp lại quyền Google Drive";
+        googleLoginButton.textContent = "Cấp lại quyền Drive";
+        googleLoginButton.classList.remove("hidden");
+        setDriveStatus(message);
+      } else {
+        setGoogleLoginStatus(message, "error");
+        setDriveStatus(message);
+      }
     }
     return;
   }
@@ -2066,9 +2100,12 @@ async function handleGoogleTokenResponse(tokenResponse) {
     && !tokenResponse.scope.split(/\s+/).includes(GOOGLE_DRIVE_APPDATA_SCOPE)
   ) {
     const message = getDriveScopeRecoveryMessage();
+    googleLoginButton.textContent = "Cấp lại quyền Drive";
     if (driveDataReady) {
       showInsufficientDriveScopeError();
     } else {
+      setGoogleLoginButtonsDisabled(false);
+      googleLoginRequiredButton.textContent = "Cấp lại quyền Drive";
       setGoogleLoginStatus(message, "error");
       setDriveStatus(message);
     }
@@ -2081,6 +2118,7 @@ async function handleGoogleTokenResponse(tokenResponse) {
   }
 
   const accessToken = tokenResponse.access_token;
+  rememberGoogleSignInPreference();
   const sessionVersion = ++driveSessionVersion;
   window.clearTimeout(driveSyncTimer);
   driveSyncTimer = null;
@@ -2091,6 +2129,10 @@ async function handleGoogleTokenResponse(tokenResponse) {
   googleAccessToken = accessToken;
   resetDriveAccountState();
 
+  await initializeAuthenticatedDriveSession(accessToken, sessionVersion);
+}
+
+async function initializeAuthenticatedDriveSession(accessToken, sessionVersion = driveSessionVersion) {
   setGoogleLoginButtonsDisabled(true);
   setGoogleLoginStatus("Đăng nhập thành công. Đang tải dữ liệu từ Google Drive...", "loading");
   setDriveStatus("Đang kiểm tra dữ liệu trên Google Drive...");
@@ -2127,8 +2169,27 @@ async function handleGoogleTokenResponse(tokenResponse) {
     setGoogleLoginButtonsDisabled(false);
     if (isInsufficientDriveScopeError(error)) {
       showInsufficientDriveScopeError();
+    } else if (error?.name === "TypeError") {
+      const message = "Không kết nối được với Google Drive. Có thể mạng, CORS hoặc trình chặn đã ngăn yêu cầu. Kiểm tra chi tiết trên màn hình và thử lại.";
+      setGoogleLoginStatus(message, "error");
+      setDriveStatus(message);
+    } else if (error?.httpStatus === 401) {
+      googleAccessToken = null;
+      if (!driveSilentRecoveryAttempted) {
+        driveSilentRecoveryAttempted = true;
+        attemptSilentGoogleToken("Access token hết hạn. Đang thử khôi phục phiên Google...");
+      } else {
+        googleLoginRequiredButton.textContent = "Đăng nhập lại Google";
+        const message = formatDriveInitializationError(error);
+        setGoogleLoginStatus(message, "error");
+        setDriveStatus(message);
+      }
     } else if (error?.message === "drive-setup-cancelled") {
       const message = "Chưa tạo dữ liệu Drive; bản dữ liệu cũ trên thiết bị chưa bị thay đổi. Đăng nhập lại để tiếp tục thiết lập.";
+      setGoogleLoginStatus(message, "error");
+      setDriveStatus(message);
+    } else if (error?.message === "legacy-local-storage-unavailable") {
+      const message = "Không thể kiểm tra dữ liệu cũ trên thiết bị. Cho phép local storage hoặc thử trong tab/trình duyệt khác.";
       setGoogleLoginStatus(message, "error");
       setDriveStatus(message);
     } else if (error?.message === "legacy-local-data-invalid") {
@@ -2136,7 +2197,7 @@ async function handleGoogleTokenResponse(tokenResponse) {
       setGoogleLoginStatus(message, "error");
       setDriveStatus(message);
     } else {
-      const message = "Không thể tải hoặc khởi tạo dữ liệu trên Google Drive. Kiểm tra kết nối/quyền Drive rồi thử đăng nhập lại.";
+      const message = formatDriveInitializationError(error);
       setGoogleLoginStatus(message, "error");
       setDriveStatus(message);
     }
@@ -2176,21 +2237,35 @@ async function handleDriveReauthorization(tokenResponse) {
       return;
     }
     console.error("Không thể xác minh lại tài khoản Google.", error);
-    const message = "Không xác minh được tài khoản để cấp lại quyền. Hãy đăng xuất rồi đăng nhập đúng tài khoản Drive.";
+    const message = isInsufficientDriveScopeError(error)
+      ? getDriveScopeRecoveryMessage()
+      : formatDriveInitializationError(error);
     googleSyncStatusElement.textContent = "Không thể xác minh lại tài khoản";
     setDriveStatus(message);
     setGoogleLoginStatus(message, "error");
+    googleLoginButton.textContent = isInsufficientDriveScopeError(error) ? "Cấp lại quyền Drive" : "Đăng nhập lại Google";
+    googleLoginButton.classList.remove("hidden");
   }
 }
 
 async function fetchGoogleAccountProfile(accessToken) {
-  const response = await fetch(`${GOOGLE_DRIVE_API}/oauth2/v3/userinfo`, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  if (!response.ok) {
-    throw new Error(`Profile request failed: ${response.status}`);
+  const url = `${GOOGLE_DRIVE_API}/oauth2/v3/userinfo`;
+  let response;
+  try {
+    response = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+  } catch (error) {
+    throw createGoogleNetworkError(url, error);
   }
-  return response.json();
+  if (!response.ok) {
+    throw await createGoogleApiError(response, "Google account profile");
+  }
+  const profile = await response.json();
+  if (!profile || typeof profile.sub !== "string" || !profile.sub) {
+    throw new Error("Google account profile response did not contain a stable account ID");
+  }
+  return profile;
 }
 
 function assertCurrentDriveSession(sessionVersion, accessToken) {
@@ -2204,18 +2279,10 @@ function isDriveSessionChangedError(error) {
 }
 
 async function loadGoogleAccountProfile(accessToken, sessionVersion) {
-  try {
-    const profile = await fetchGoogleAccountProfile(accessToken);
-    assertCurrentDriveSession(sessionVersion, accessToken);
-    googleAccountId = profile.sub || null;
-    googleAccountNameElement.textContent = profile.email || profile.name || "Đã đăng nhập Google";
-  } catch (error) {
-    if (isDriveSessionChangedError(error)) {
-      throw error;
-    }
-    console.error("Không thể tải thông tin tài khoản Google.", error);
-    googleAccountNameElement.textContent = "Đã đăng nhập Google";
-  }
+  const profile = await fetchGoogleAccountProfile(accessToken);
+  assertCurrentDriveSession(sessionVersion, accessToken);
+  googleAccountId = profile.sub;
+  googleAccountNameElement.textContent = profile.email || profile.name || "Đã đăng nhập Google";
 }
 
 function resetDriveAccountState() {
@@ -2377,8 +2444,72 @@ function loadGoogleIdentityServices() {
 
 function handleGoogleIdentityServicesError(error) {
   console.error("Google Identity Services báo lỗi.", error);
-  setGoogleLoginStatus(getGooglePopupErrorMessage(error), "error");
-  setDriveStatus("Không thể đăng nhập Google.");
+  if (silentSignInAttempt) {
+    silentSignInAttempt = false;
+    window.clearTimeout(silentSignInTimer);
+    silentSignInTimer = null;
+    if (driveDataReady) {
+      googleAccessToken = null;
+      showDriveReauthenticationRequired("Google cần xác nhận lại phiên. Nhấn nút đăng nhập để tiếp tục.");
+    } else {
+      setGoogleLoginButtonsDisabled(false);
+      setGoogleLoginStatus("Google cần bạn xác nhận đăng nhập. Nhấn nút bên dưới để tiếp tục.", "error");
+    }
+    return;
+  }
+  const message = getGooglePopupErrorMessage(error);
+  setGoogleLoginStatus(message, "error");
+  setDriveStatus(message);
+}
+
+function attemptSilentGoogleToken(message) {
+  if (!googleTokenClient || silentSignInAttempt) {
+    return;
+  }
+  silentSignInAttempt = true;
+  setGoogleLoginButtonsDisabled(true);
+  setGoogleLoginStatus(message, "loading");
+  if (driveDataReady) {
+    setDriveStatus(message);
+    googleSyncStatusElement.textContent = "Đang khôi phục phiên Google...";
+  }
+  silentSignInTimer = window.setTimeout(() => {
+    if (!silentSignInAttempt) {
+      return;
+    }
+    silentSignInAttempt = false;
+    silentSignInTimer = null;
+    if (driveDataReady) {
+      googleAccessToken = null;
+      showDriveReauthenticationRequired("Google chưa khôi phục được phiên tự động. Nhấn nút đăng nhập để tiếp tục.");
+    } else {
+      setGoogleLoginButtonsDisabled(false);
+      setGoogleLoginStatus("Không thể khôi phục phiên tự động. Nhấn nút bên dưới để tiếp tục.", "error");
+    }
+  }, 8000);
+  try {
+    googleTokenClient.requestAccessToken({ prompt: "none" });
+  } catch (error) {
+    silentSignInAttempt = false;
+    window.clearTimeout(silentSignInTimer);
+    silentSignInTimer = null;
+    console.error("Không thể thử khôi phục phiên Google.", error);
+    if (driveDataReady) {
+      googleAccessToken = null;
+      showDriveReauthenticationRequired(getGooglePopupErrorMessage(error));
+    } else {
+      setGoogleLoginButtonsDisabled(false);
+      setGoogleLoginStatus(getGooglePopupErrorMessage(error), "error");
+    }
+  }
+}
+
+function showDriveReauthenticationRequired(message) {
+  googleLoginButton.textContent = "Đăng nhập lại Google";
+  googleLoginButton.classList.remove("hidden");
+  googleSyncStatusElement.textContent = "Cần đăng nhập lại Google";
+  setDriveStatus(message);
+  setGoogleLoginStatus(message, "error");
 }
 
 function setGoogleLoginButtonsDisabled(disabled) {
@@ -2389,6 +2520,31 @@ function setGoogleLoginButtonsDisabled(disabled) {
 function setGoogleLoginStatus(message, state) {
   googleLoginStatusElement.textContent = message;
   googleLoginStatusElement.dataset.state = state;
+}
+
+function hasGoogleSignInPreference() {
+  try {
+    return localStorage.getItem(GOOGLE_SIGNIN_PREFERENCE_KEY) === "true";
+  } catch (error) {
+    console.warn("Không thể đọc tùy chọn phiên Google.", error);
+    return false;
+  }
+}
+
+function rememberGoogleSignInPreference() {
+  try {
+    localStorage.setItem(GOOGLE_SIGNIN_PREFERENCE_KEY, "true");
+  } catch (error) {
+    console.warn("Không thể giữ tùy chọn đăng nhập trên thiết bị.", error);
+  }
+}
+
+function clearGoogleSignInPreference() {
+  try {
+    localStorage.removeItem(GOOGLE_SIGNIN_PREFERENCE_KEY);
+  } catch (error) {
+    console.warn("Không thể xóa tùy chọn đăng nhập trên thiết bị.", error);
+  }
 }
 
 function getGoogleInitializationErrorMessage(error) {
@@ -2416,6 +2572,38 @@ function getGoogleTokenErrorMessage(error) {
     return "Bạn chưa cấp quyền cần thiết. Hãy thử lại và chấp thuận quyền Google Drive.";
   }
   return "Google từ chối yêu cầu đăng nhập. Kiểm tra OAuth Client ID, Authorized JavaScript origins, màn hình đồng ý OAuth và Google Drive API.";
+}
+
+function formatDriveInitializationError(error) {
+  if (isInsufficientDriveScopeError(error)) {
+    return getDriveScopeRecoveryMessage();
+  }
+  if (
+    error?.operation?.toLowerCase().includes("drive")
+    && (
+      error?.reasonCodes?.includes("accessNotConfigured")
+      || /has not been used in project|is disabled|enable it by visiting/i.test(error?.apiMessage || "")
+    )
+  ) {
+    return `Google Drive API chưa được bật trong project OAuth. Bật Google Drive API tại Google Cloud Console → APIs & Services → Library. Chi tiết: ${error.apiMessage || "API chưa được cấu hình."}`;
+  }
+  if (error?.httpStatus === 401) {
+    return `Google từ chối access token (HTTP 401). Hãy đăng nhập lại và chấp thuận quyền Google Drive. Chi tiết: ${error.apiMessage || error.message}`;
+  }
+  if (error?.httpStatus === 403) {
+    const reasons = error.reasonCodes?.length ? ` Mã: ${error.reasonCodes.join(", ")}.` : "";
+    return `Google API từ chối yêu cầu (HTTP 403). Kiểm tra quyền OAuth và cấu hình project.${reasons} Chi tiết: ${error.apiMessage || error.message}`;
+  }
+  if (error?.httpStatus) {
+    return `${error.operation || "Google Drive"} thất bại (HTTP ${error.httpStatus}). Chi tiết: ${error.apiMessage || error.message}`;
+  }
+  if (error?.name === "GoogleNetworkError") {
+    return `Không thể kết nối tới ${error.endpoint} (lỗi mạng/CORS/trình chặn). Chi tiết: ${error.message}`;
+  }
+  if (error?.message === "drive-data-payload-invalid") {
+    return "File dữ liệu trong Google Drive không đúng định dạng CashFlow. File không bị ghi đè; hãy khôi phục bản sao JSON hợp lệ.";
+  }
+  return `Không thể khởi tạo Google Drive: ${error?.message || "lỗi không xác định"}. Kiểm tra Console của trình duyệt để xem nguyên nhân kỹ thuật.`;
 }
 
 function getDriveScopeRecoveryMessage() {
@@ -2459,10 +2647,16 @@ async function handleGoogleLogout() {
   driveSessionVersion += 1;
   window.clearTimeout(driveSyncTimer);
   driveSyncTimer = null;
+  window.clearTimeout(silentSignInTimer);
+  silentSignInTimer = null;
+  silentSignInAttempt = false;
+  driveSilentRecoveryAttempted = false;
   googleAccessToken = null;
+  clearGoogleSignInPreference();
   resetDriveAccountState();
   driveSyncInProgress = false;
   googleLoginButton.textContent = "Đăng nhập Google";
+  googleLoginRequiredButton.textContent = "Đăng nhập bằng Google";
   googleLoginButton.classList.remove("hidden");
   googleLogoutButton.classList.add("hidden");
   googleLoginRequiredElement.classList.remove("is-hidden");
@@ -2562,8 +2756,19 @@ async function syncCurrentDataToDrive() {
     driveSavePending = true;
     if (isInsufficientDriveScopeError(error)) {
       showInsufficientDriveScopeError();
+    } else if (error?.httpStatus === 401) {
+      googleAccessToken = null;
+      if (!driveSilentRecoveryAttempted) {
+        driveSilentRecoveryAttempted = true;
+        attemptSilentGoogleToken("Phiên Google hết hạn. Đang thử khôi phục để lưu dữ liệu...");
+      } else {
+        showDriveReauthenticationRequired(formatDriveInitializationError(error));
+      }
     } else {
-      setDriveStatus("Không thể lưu thay đổi lên Google Drive. Dữ liệu chưa được xác nhận là đã lưu.");
+      const message = error?.httpStatus
+        ? formatDriveInitializationError(error)
+        : "Không thể lưu thay đổi lên Google Drive. Dữ liệu chưa được xác nhận là đã lưu.";
+      setDriveStatus(message);
       scheduleDriveRetry();
     }
     return false;
@@ -2701,22 +2906,73 @@ async function updateDriveDataFile(fileId, payload, sessionVersion, accessToken)
 
 async function driveFetch(url, options, sessionVersion, accessToken) {
   assertCurrentDriveSession(sessionVersion, accessToken);
-  const response = await fetch(url, {
+  let response;
+  try {
+    response = await fetch(url, {
     ...options,
     headers: {
       ...(options.headers || {}),
       Authorization: `Bearer ${googleAccessToken}`,
     },
   });
+  } catch (error) {
+    throw createGoogleNetworkError(url, error);
+  }
   assertCurrentDriveSession(sessionVersion, accessToken);
-  if (response.status === 403) {
-    const insufficientScope = await responseHasInsufficientDriveScope(response);
-    assertCurrentDriveSession(sessionVersion, accessToken);
-    if (insufficientScope) {
-      throw new Error("drive-access-token-scope-insufficient");
-    }
+  if (!response.ok) {
+    const operation = new URL(url).pathname;
+    throw await createGoogleApiError(response, operation);
   }
   return response;
+}
+
+function createGoogleNetworkError(url, cause) {
+  const endpoint = new URL(url).pathname;
+  const error = new Error(
+    `Network/CORS request failed for ${endpoint}: ${cause?.message || "fetch failed"}`,
+    { cause },
+  );
+  error.name = "GoogleNetworkError";
+  error.endpoint = endpoint;
+  return error;
+}
+
+async function createGoogleApiError(response, operation) {
+  let payload = null;
+  try {
+    payload = await response.clone().json();
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) {
+      throw error;
+    }
+  }
+
+  const apiError = payload?.error || {};
+  const details = Array.isArray(apiError.details) ? apiError.details : [];
+  const legacyErrors = Array.isArray(apiError.errors) ? apiError.errors : [];
+  const reasonCodes = [
+    ...details.map((detail) => detail?.reason),
+    ...legacyErrors.map((item) => item?.reason),
+  ].filter((reason) => typeof reason === "string");
+  const apiMessage = apiError.message
+    || legacyErrors.find((item) => typeof item?.message === "string")?.message
+    || response.statusText
+    || "Google API returned an error without a message";
+  const error = new Error(
+    reasonCodes.includes("ACCESS_TOKEN_SCOPE_INSUFFICIENT")
+      ? "drive-access-token-scope-insufficient"
+      : `${operation} failed (HTTP ${response.status}): ${apiMessage}`,
+  );
+  error.name = "GoogleApiError";
+  error.httpStatus = response.status;
+  error.apiStatus = apiError.status;
+  error.apiMessage = apiMessage;
+  error.operation = operation;
+  error.reasonCodes = reasonCodes;
+  if (response.status === 403 && await responseHasInsufficientDriveScope(response)) {
+    error.message = "drive-access-token-scope-insufficient";
+  }
+  return error;
 }
 
 async function responseHasInsufficientDriveScope(response) {
@@ -2732,11 +2988,14 @@ async function responseHasInsufficientDriveScope(response) {
 
   const apiError = payload?.error;
   const details = Array.isArray(apiError?.details) ? apiError.details : [];
-  const hasScopeReason = details.some((detail) => detail?.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT");
+  const legacyErrors = Array.isArray(apiError?.errors) ? apiError.errors : [];
+  const hasScopeReason = details.some((detail) => detail?.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT")
+    || legacyErrors.some((item) => item?.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT");
   const errorText = [
     apiError?.status,
     apiError?.message,
     ...details.flatMap((detail) => [detail?.reason, detail?.message]),
+    ...legacyErrors.flatMap((item) => [item?.reason, item?.message]),
   ].filter(Boolean).join(" ");
 
   return hasScopeReason || /ACCESS_TOKEN_SCOPE_INSUFFICIENT|INSUFFICIENT AUTHENTICATION SCOPES/i.test(errorText);
